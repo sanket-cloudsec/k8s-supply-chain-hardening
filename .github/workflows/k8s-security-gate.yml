@@ -1,4 +1,4 @@
-name: Kubernetes Security & PSS Policy Gate
+name: Kubernetes & Supply-Chain Security Gate
 
 on:
   push:
@@ -8,13 +8,14 @@ on:
 
 permissions:
   contents: read
+  id-token: write
 
 jobs:
   k8s-security-scan:
-    name: Checkov Kubernetes & PSS Audit
+    name: 1. Checkov Kubernetes & PSS Audit
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout Kubernetes Manifests
+      - name: Checkout Code
         uses: actions/checkout@v4
 
       - name: Run Checkov Kubernetes Security Audit
@@ -23,3 +24,46 @@ jobs:
           directory: manifests
           framework: kubernetes
           soft_fail: false
+
+  supply-chain-sbom-sign:
+    name: 2. Syft SBOM & Cosign Keyless Signing
+    runs-on: ubuntu-latest
+    needs: k8s-security-scan
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Build Hardened Container Image
+        run: docker build -t cloudsec-api:${{ github.sha }} .
+
+      - name: Install Anchore Syft & Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          image: cloudsec-api:${{ github.sha }}
+          format: cyclonedx-json
+          output-file: sbom.cyclonedx.json
+          upload-artifact: false
+
+      - name: Install Sigstore Cosign
+        uses: sigstore/cosign-installer@v3
+
+      - name: Sign SBOM Keylessly via Sigstore OIDC & Rekor
+        env:
+          COSIGN_EXPERIMENTAL: "1"
+        run: |
+          cosign sign-blob --yes \
+            --bundle sbom.cyclonedx.json.bundle \
+            sbom.cyclonedx.json
+          cosign verify-blob \
+            --bundle sbom.cyclonedx.json.bundle \
+            --certificate-identity-regexp="https://github.com/sanket-cloudsec/k8s-supply-chain-hardening.*" \
+            --certificate-oidc-issuer="https://token.actions.githubusercontent.com" \
+            sbom.cyclonedx.json
+
+      - name: Upload Signed SBOM & Sigstore Bundle Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: signed-sbom-attestation
+          path: |
+            sbom.cyclonedx.json
+            sbom.cyclonedx.json.bundle
